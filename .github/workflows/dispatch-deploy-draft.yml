@@ -1,20 +1,538 @@
 name: Deploy Draft
+# A run this workflow starts on the default branch is named after its pull request.
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('Draft for pull request #{0}', inputs.pull_request_number) || github.event.pull_request.title }}"
 
 on:
   pull_request:
     branches:
       - '**'
+  # Job dispatch-deploy starts this workflow on the default branch for its pull request,
+  # since only a run on the default branch can use the docs write app's key.
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: 'The pull request to build a draft for'
+        required: true
+        type: string
+
+permissions: {}
 
 jobs:
-  dispatch-deploy:
+  fork-notice:
+    # dispatch-deploy skips pull requests from forks, since a preview needs this repository's
+    # secrets. This job runs only for those, and its name in the pull request's checks is the
+    # notice. It needs no token and runs none of the pull request's code.
+    name: No preview for pull requests from forks
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Explain
+        run: |
+          echo "::notice title=No preview::Pull requests from forks don't get a preview, because building one needs this repository's secrets. If you need a preview, ask a maintainer."
+          {
+            echo "### No preview for this pull request"
+            echo "Pull requests from forks don't get a preview, because building one needs this repository's secrets."
+            echo "If you need a preview, ask a maintainer."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  dispatch-deploy:
+    # The pull request's own run. It checks the branch names, starts this workflow on the
+    # default branch, where job preview builds the draft, and marks the Docs preview status
+    # pending. It holds no key. Pull requests from forks get a read-only token, so they're
+    # skipped instead of failing.
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write        # to start this workflow on the default branch
+      issues: write         # to explain a refused branch name on the pull request
+      pull-requests: write  # (the same comment)
+      statuses: write       # to set the Docs preview status
 
     steps:
-      - name: Deploy Draft
-        uses: convictional/trigger-workflow-and-wait@v1.6.5
+      - name: Check Branch Names
+        id: names
+        env:
+          BUILD_BRANCH: ${{ github.base_ref }}
+          DRAFT_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          # deploy-draft.yml's Check Inputs step refuses these names too, and so does job
+          # preview. Checking them here first lets this check, and the comment below, say
+          # what to do.
+          check_branch() {
+            [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+              && [[ "$1" != *..* && "$1" != *//* && "$1" != */.* && "$1" != */ \
+                    && "$1" != *. && "$1" != *.lock ]]
+          }
+          refused=""
+          check_branch "$DRAFT_BRANCH" || refused="head"
+          check_branch "$BUILD_BRANCH" || refused="${refused:+$refused-and-}base"
+          echo "refused=$refused" >> "$GITHUB_OUTPUT"
+          if [[ -n "$refused" ]]; then
+            # The names themselves stay out of the log's commands and the comment.
+            case "$refused" in
+              head) what="This pull request's branch name isn't one";;
+              base) what="The name of the branch this pull request merges into isn't one";;
+              *) what="Neither this pull request's branch name nor the name of the branch it merges into is one";;
+            esac
+            rule="Branch names need to start with a letter (a-z or A-Z) or a digit and use only those letters, digits, '-', '_', '.' and '/', up to 200 characters."
+            echo "::error title=Branch name not accepted::$what the preview build accepts. $rule"
+            { echo "### No preview: branch name not accepted"; echo "$what the preview build accepts. $rule"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Branch names checked."
+
+      - name: Explain the Branch Name on the Pull Request
+        if: ${{ !cancelled() && steps.names.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+          REFUSED: ${{ steps.names.outputs.refused }}
+        run: |
+          set -uo pipefail
+          # Post once: every later push to the branch is refused the same way.
+          if ! earlier=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER/comments" \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- datastax-docs-draft-branch-name -->"))) | .id'); then
+            echo "::warning::Couldn't list this pull request's comments; posting anyway."
+            earlier=""
+          fi
+          if [[ -n "$earlier" ]]; then
+            echo "The pull request already explains the branch name."
+            exit 0
+          fi
+          body="$RUNNER_TEMP/branch-name-comment.md"
+          {
+            # The first marker lets the next draft comment hide this one.
+            echo '<!-- datastax-docs-draft -->'
+            echo '<!-- datastax-docs-draft-branch-name -->'
+            echo '**No preview for this pull request.** :x:'
+            echo
+            case "$REFUSED" in
+              head) echo "This pull request's branch name isn't one the preview build accepts.";;
+              base) echo "The name of the branch this pull request merges into isn't one the preview build accepts.";;
+              *) echo "Neither this pull request's branch name nor the name of the branch it merges into is one the preview build accepts.";;
+            esac
+            echo
+            # The backticks are Markdown, not commands.
+            # shellcheck disable=SC2016
+            echo 'Branch names need to start with a letter (`a-z` or `A-Z`) or a digit and use only those letters, digits, hyphens (`-`), underscores (`_`), dots (`.`) and slashes (`/`), up to 200 characters, as in `DOC-1234-fix-table` or `release/2.0`. Names like `c++-driver`, `DBSchema+Astra` or `fix-#123` are refused.'
+            echo
+            if [[ "$REFUSED" != base ]]; then
+              echo 'To get a preview, push this work to a branch with a name like that and open a new pull request from it. Renaming this branch on GitHub would close this pull request.'
+            fi
+            if [[ "$REFUSED" != head ]]; then
+              echo 'Ask a maintainer about the branch this pull request merges into.'
+            fi
+          } > "$body"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER/comments" -F "body=@$body" >/dev/null
+
+      - name: Start the Draft on the Default Branch
+        id: start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Only a run on the default branch can use the docs write app's key: its
+          # environment, riptano-docs-ci-write, allows no other branch. So start this
+          # workflow there, for this pull request; that run looks the pull request up
+          # itself, and runs the default branch's copy of this file, not this one.
+          jq -n --arg ref "$DEFAULT_BRANCH" --arg number "$PULL_REQUEST_NUMBER" \
+            '{ref: $ref, inputs: {pull_request_number: $number}, return_run_details: true}' > "$RUNNER_TEMP/start.json"
+          if ! response=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/dispatch-deploy-draft.yml/dispatches" \
+              --input "$RUNNER_TEMP/start.json" 2> "$RUNNER_TEMP/start.err"); then
+            echo "::error::The draft couldn't be started on $DEFAULT_BRANCH ($(tail -1 "$RUNNER_TEMP/start.err")). If this workflow on $DEFAULT_BRANCH is still the older version, which can't be started this way, merge this change there first."
+            exit 1
+          fi
+          url=$(jq -r '.html_url // empty' <<<"$response" 2>/dev/null || true)
+          if [[ "$url" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"* ]]; then
+            # Without the run's address, point at this workflow's runs.
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/dispatch-deploy-draft.yml"
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Started the draft's run on $DEFAULT_BRANCH: $url"
+          { echo "### Draft started"; echo "The run on the default branch builds the draft and comments on this pull request: $url"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set the Docs Preview Status
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NAMES_OUTCOME: ${{ steps.names.outcome }}
+          START_OUTCOME: ${{ steps.start.outcome }}
+          START_URL: ${{ steps.start.outputs.url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # The default-branch run updates this status as the build goes. Setting it here
+          # first shows the preview on the pull request from the start, and a stall (for
+          # example a run the environment refused) as a status that stays pending.
+          if [[ "$NAMES_OUTCOME" == failure ]]; then
+            state=error; description="No preview: branch name not accepted"; url=$RUN_URL
+          elif [[ "$START_OUTCOME" == success ]]; then
+            state=pending; description="Starting the preview build"; url=$START_URL
+          else
+            state=error; description="No preview: the build couldn't start"; url=$RUN_URL
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="Docs preview" \
+            -f description="$description" -f target_url="$url" >/dev/null \
+            || echo "::warning::Couldn't set the Docs preview status."
+
+  preview:
+    # The run on the default branch, which job dispatch-deploy starts for its pull request.
+    # It's the only run that can use the docs write app's key: the key is a secret of the
+    # riptano-docs-ci-write environment, which only the default branch may use. It runs none
+    # of the pull request's code; it reads the pull request's branch names, checks them and
+    # passes them to the draft build.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    # Two waits of up to 50 minutes each, plus the steps around them.
+    timeout-minutes: 120
+    environment:
+      name: riptano-docs-ci-write
+      # The environment is here for its key. A draft isn't a deployment of this
+      # repository, so GitHub records none.
+      deployment: false
+    permissions:
+      contents: read        # to look up the pull request
+      issues: write         # to comment on the pull request
+      pull-requests: write  # to look up the pull request, comment and hide earlier comments
+      statuses: write       # to set the Docs preview status
+
+    steps:
+      - name: Look Up the Pull Request
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
+        run: |
+          set -euo pipefail
+          [[ "$PULL_REQUEST_NUMBER" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pull_request_number must be a number."; exit 1; }
+          # Three tries, 10 seconds apart: without the pull request's head commit, this run
+          # can't update its Docs preview status, which would stay at "Starting".
+          pr=""
+          for try in 1 2 3; do
+            if pr=$(gh pr view "$PULL_REQUEST_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,isCrossRepository,baseRefName,headRefName,headRefOid); then
+              break
+            fi
+            pr=""
+            [[ $try -eq 3 ]] || sleep 10
+          done
+          [[ -n "$pr" ]] || { echo "::error::Couldn't look up #$PULL_REQUEST_NUMBER."; exit 1; }
+          if [[ "$(jq -r .state <<<"$pr")" != OPEN || "$(jq -r .isCrossRepository <<<"$pr")" != false ]]; then
+            echo "::error::#$PULL_REQUEST_NUMBER isn't an open pull request from a branch of this repository."
+            exit 1
+          fi
+          head_sha=$(jq -r .headRefOid <<<"$pr")
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Couldn't read the head commit of #$PULL_REQUEST_NUMBER."; exit 1; }
+          # jq builds the draft build's inputs, so no branch name can break the JSON.
+          {
+            echo "pull_request_number=$PULL_REQUEST_NUMBER"
+            echo "head_sha=$head_sha"
+            echo "payload=$(jq -c --arg build_repository "$GITHUB_REPOSITORY" --arg pull_request_number "$PULL_REQUEST_NUMBER" \
+              '{build_repository: $build_repository, build_branch: .baseRefName, draft_branch: .headRefName, pull_request_number: $pull_request_number}' <<<"$pr")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check Branch Names
+        id: names
+        env:
+          PAYLOAD: ${{ steps.inputs.outputs.payload }}
+        run: |
+          set -euo pipefail
+          # The pull request's own run checked these, and explained a refused name on the
+          # pull request. Check them again, since this run can also be started by hand.
+          check_branch() {
+            [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+              && [[ "$1" != *..* && "$1" != *//* && "$1" != */.* && "$1" != */ \
+                    && "$1" != *. && "$1" != *.lock ]]
+          }
+          if ! check_branch "$(jq -r '.draft_branch' <<<"$PAYLOAD")" \
+              || ! check_branch "$(jq -r '.build_branch' <<<"$PAYLOAD")"; then
+            echo "::error title=Branch name not accepted::A branch name of this pull request isn't one the preview build accepts."
+            exit 1
+          fi
+          echo "Branch names checked."
+
+      - name: Mark the Preview Building
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="Docs preview" \
+            -f description="Building the preview" -f target_url="$RUN_URL" >/dev/null \
+            || echo "::warning::Couldn't set the Docs preview status."
+
+      - name: Get Write App Token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          # The docs write app, riptano-docs-ci-write: Actions write only, installed only on
+          # riptano/datastax-docs-site. Its key is a secret of this job's environment.
+          client-id: ${{ vars.RIPTANO_DOCS_CI_WRITE_CLIENT_ID }}
+          private-key: ${{ secrets.RIPTANO_DOCS_CI_WRITE_PRIVATE_KEY }}
           owner: riptano
-          repo: datastax-docs-site
-          github_token: ${{ secrets.DOC_GITHUB_PAT_CROSS_ORG }}
-          workflow_file_name: deploy-draft.yml
-          client_payload: '{ "build_repository": "${{ github.event.repository.full_name }}", "build_branch": "${{ github.base_ref }}", "draft_branch": "${{ github.event.pull_request.head.ref }}", "pull_request_number": "${{ github.event.pull_request.number }}" }'
+          repositories: datastax-docs-site
+          permission-actions: write
+
+      - name: Start the Draft Build
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          PAYLOAD: ${{ steps.inputs.outputs.payload }}
+        run: |
+          set -euo pipefail
+          # Start deploy-draft.yml on main, and ask GitHub for the new run's ID, so this
+          # run follows its own draft build and no other.
+          jq -n --argjson inputs "$PAYLOAD" '{ref: "main", inputs: $inputs, return_run_details: true}' \
+            > "$RUNNER_TEMP/dispatch.json"
+          response=$(gh api -X POST repos/riptano/datastax-docs-site/actions/workflows/deploy-draft.yml/dispatches \
+            --input "$RUNNER_TEMP/dispatch.json")
+          run_id=$(jq -r '.workflow_run_id // empty' <<<"$response")
+          if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::GitHub didn't return the new run's ID, so this run can't follow it. A draft build may have started anyway."
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Started the draft build: $(jq -r '.html_url // empty' <<<"$response")"
+
+      - name: Wait for the Draft Build
+        if: ${{ !cancelled() && steps.dispatch.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+        run: |
+          set -uo pipefail
+          # The token lasts an hour, so wait up to 50 minutes with it. A failed call is
+          # tried again on the next round instead of ending the wait.
+          while (( SECONDS < 3000 )); do
+            status=$(gh api "repos/riptano/datastax-docs-site/actions/runs/$RUN_ID" --jq .status 2>/dev/null) || status=""
+            if [[ "$status" == completed ]]; then
+              echo "The draft build has finished."
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "The draft build is still running; the steps below go on waiting with a fresh token."
+
+      - name: Get Write App Token for the Result
+        id: result_token
+        if: ${{ !cancelled() && steps.dispatch.outcome == 'success' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # A fresh token, since the draft build can outlast the first one's hour.
+          client-id: ${{ vars.RIPTANO_DOCS_CI_WRITE_CLIENT_ID }}
+          private-key: ${{ secrets.RIPTANO_DOCS_CI_WRITE_PRIVATE_KEY }}
+          owner: riptano
+          repositories: datastax-docs-site
+          permission-actions: read
+
+      - name: Get Draft Result
+        id: result
+        if: ${{ !cancelled() && steps.result_token.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.result_token.outputs.token }}
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+          BUILD_REPOSITORY: ${{ github.repository }}
+          PULL_REQUEST_NUMBER: ${{ steps.inputs.outputs.pull_request_number }}
+        run: |
+          set -euo pipefail
+          site=riptano/datastax-docs-site
+          # Each call gets three tries, 10 seconds apart, so one failed call doesn't
+          # lose the comment.
+          api() {
+            local try out
+            for try in 1 2 3; do
+              # Keep only a successful try's output: a failed one prints GitHub's error.
+              if out=$(gh api "$@"); then printf '%s\n' "$out"; return 0; fi
+              [[ $try -eq 3 ]] || sleep 10
+            done
+            return 1
+          }
+          finish() {
+            { echo "comment=$1"; echo "conclusion=$2"; echo "run_url=$3"; echo "draft_url=${4:-}"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Wait up to 50 more minutes, with the fresh token.
+          run=$(api "repos/$site/actions/runs/$RUN_ID")
+          while [[ "$(jq -r .status <<<"$run")" != completed && $SECONDS -lt 3000 ]]; do
+            sleep 30
+            run=$(api "repos/$site/actions/runs/$RUN_ID")
+          done
+          run_url=$(jq -r .html_url <<<"$run")
+          conclusion=$(jq -r '.conclusion // "unfinished"' <<<"$run")
+          title=$(jq -r '.display_title // ""' <<<"$run")
+
+          case "$title" in
+            "Draft $BUILD_REPOSITORY#$PULL_REQUEST_NUMBER") ;;
+            "Draft "*)
+              echo "::warning::$run_url is named '$title', not after this pull request."
+              finish fallback "$conclusion" "$run_url";;
+            *)
+              # deploy-draft.yml on main names its runs from riptano/datastax-docs-site#376
+              # on. Until then its runs show the workflow's name, and it comments by itself.
+              finish none "$conclusion" "$run_url";;
+          esac
+          # A newer build of a branch with the same name (in this repository or another)
+          # replaced this one. The newer build's trigger reports on its own pull request.
+          [[ "$conclusion" != cancelled ]] || finish none "$conclusion" "$run_url"
+          [[ "$conclusion" != unfinished ]] || finish fallback "$conclusion" "$run_url"
+
+          # The run's draft-result artifact holds result.json and the comment to post.
+          artifact=$(api "repos/$site/actions/runs/$RUN_ID/artifacts?name=draft-result" --jq '.artifacts[0].id // empty')
+          [[ -n "$artifact" ]] || finish fallback "$conclusion" "$run_url"
+          dir="$RUNNER_TEMP/draft-result"
+          mkdir -p "$dir"
+          zip="$RUNNER_TEMP/draft-result.zip"
+          for try in 1 2 3; do
+            if gh api "repos/$site/actions/artifacts/$artifact/zip" > "$zip"; then break; fi
+            [[ $try -lt 3 ]] || finish fallback "$conclusion" "$run_url"
+            sleep 10
+          done
+          unzip -q -o "$zip" -d "$dir"
+          # The draft build can run a docs-ui pull request's code, so use only plain files
+          # from its result, never a link to a file elsewhere on this runner.
+          for f in result.json comment.md; do
+            if [[ -L "$dir/$f" || ( -e "$dir/$f" && ! -f "$dir/$f" ) ]]; then
+              echo "::warning::The draft result's $f isn't a plain file; not using the result."
+              rm -rf "$dir"
+              finish fallback "$conclusion" "$run_url"
+            fi
+          done
+          if jq -e --arg repo "$BUILD_REPOSITORY" --arg pr "$PULL_REQUEST_NUMBER" \
+              '.build_repository == $repo and (.pull_request_number | tostring) == $pr' "$dir/result.json" >/dev/null; then
+            # Only an https address on the draft site goes into the status's link.
+            draft_url=$(jq -r '.url // empty' "$dir/result.json")
+            [[ "$draft_url" == https://* && "$draft_url" != *[[:space:]]* ]] || draft_url=""
+            finish result "$conclusion" "$run_url" "$draft_url"
+          fi
+          echo "::warning::The draft result in $run_url is for another pull request; not using it."
+          rm -rf "$dir"
+          finish fallback "$conclusion" "$run_url"
+
+      - name: Comment on the Pull Request
+        # Only once the result step has run: if the result can't be looked up, the run
+        # fails without adding a comment.
+        if: ${{ !cancelled() && steps.inputs.outcome == 'success' && steps.result.outcome == 'success' && steps.result.outputs.comment != 'none' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST_NUMBER: ${{ steps.inputs.outputs.pull_request_number }}
+          COMMENT: ${{ steps.result.outputs.comment }}
+          CONCLUSION: ${{ steps.result.outputs.conclusion }}
+          RUN_URL: ${{ steps.result.outputs.run_url }}
+          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          marker='<!-- datastax-docs-draft -->'
+          body="$RUNNER_TEMP/draft-comment.md"
+          if [[ "$COMMENT" == result && ! -L "$RUNNER_TEMP/draft-result/comment.md" && -s "$RUNNER_TEMP/draft-result/comment.md" ]]; then
+            cp "$RUNNER_TEMP/draft-result/comment.md" "$body"
+          else
+            # The draft build's own comment couldn't be had: say so, with a link.
+            if [[ "$CONCLUSION" == success ]]; then status='Deploy successful! :white_check_mark:'
+            elif [[ "$CONCLUSION" == unfinished ]]; then status='Still building after 100 minutes.'
+            else status='Build failure! :x:'; fi
+            if [[ -n "$RUN_URL" ]]; then where="[the draft build]($RUN_URL)"; else where="[this workflow's log]($LOG_URL)"; fi
+            {
+              echo "$marker"
+              echo "$status The draft build's result couldn't be read (\`${CONCLUSION:-not started}\`). See $where."
+            } > "$body"
+          fi
+
+          # deploy-draft already redacts tokens in its log; also blank out anything shaped
+          # like a GitHub token or URL credentials, since this comment can be public.
+          sed -E -i 's/(gh[oprsu]_|github_pat_)[A-Za-z0-9_]{20,}/***/g; s#(https?://)[^/@[:space:]]+@#\1***@#g' "$body"
+
+          # GitHub refuses comments over 65,536 characters, and build log lines can be
+          # long: cut the comment short and close the log's code block.
+          if (( $(wc -c < "$body") > 60000 )); then
+            # Cut at a byte count, then drop a character the cut may have split.
+            # iconv exits 1 when it drops a character, after writing the rest.
+            head -c 60000 "$body" | iconv -f UTF-8 -t UTF-8 -c > "$body.cut" 2>/dev/null || true
+            printf '\n%s\n\n(Cut short. The whole log is in [the draft build](%s).)\n' \
+              "\`\`\`" "${RUN_URL:-$LOG_URL}" >> "$body.cut"
+            mv "$body.cut" "$body"
+          fi
+
+          # List this pull request's earlier draft comments, post the new one, then hide the
+          # earlier ones (best effort): if the post fails, the earlier ones stay in view.
+          earlier="$RUNNER_TEMP/earlier-comments.txt"
+          if ! gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER/comments" --jq '.[]
+              | select((.user.login == "github-actions[bot]" and (.body | contains("<!-- datastax-docs-draft -->")))
+                       or (.body | test("^(Build failure! :x:|Build successful! :white_check_mark:|Deploy successful!)")))
+              | .node_id' > "$earlier"; then
+            echo "::warning::Couldn't list this pull request's comments, so none were hidden."
+            : > "$earlier"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER/comments" -F "body=@$body" >/dev/null || exit 1
+          while read -r id; do
+            # The query's $id is a GraphQL variable, so it stays in single quotes.
+            # shellcheck disable=SC2016
+            gh api graphql -f id="$id" \
+              -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' \
+              >/dev/null || echo "::warning::Couldn't hide comment $id."
+          done < "$earlier"
+
+      - name: Report the Draft Build's Result
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          NAMES_OUTCOME: ${{ steps.names.outcome }}
+          TOKEN_OUTCOME: ${{ steps.app_token.outcome }}
+          DISPATCH_OUTCOME: ${{ steps.dispatch.outcome }}
+          CONCLUSION: ${{ steps.result.outputs.conclusion }}
+          RUN_URL: ${{ steps.result.outputs.run_url }}
+          DRAFT_URL: ${{ steps.result.outputs.draft_url }}
+          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # Sets the pull request's Docs preview status. Its link opens the draft when the
+          # build worked, and this run otherwise: this run's log is in this repository, and
+          # it links to the draft build.
+          status() {
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$1" -f context="Docs preview" \
+              -f description="$2" -f target_url="$3" >/dev/null \
+              || echo "::warning::Couldn't set the Docs preview status."
+          }
+          if [[ -z "$HEAD_SHA" ]]; then
+            # Look Up the Pull Request has said why.
+            exit 1
+          fi
+          if [[ "$NAMES_OUTCOME" == failure ]]; then
+            # Check Branch Names has said why.
+            status error "No preview: branch name not accepted" "$LOG_URL"
+            exit 1
+          fi
+          if [[ "$TOKEN_OUTCOME" == failure ]]; then
+            echo "::error::No docs write app token, so no draft build started. Check that this repository has the RIPTANO_DOCS_CI_WRITE_CLIENT_ID variable and the RIPTANO_DOCS_CI_WRITE_PRIVATE_KEY secret of its riptano-docs-ci-write environment, and that the app is installed on riptano/datastax-docs-site and not suspended."
+            status error "No preview: the write app isn't set up here" "$LOG_URL"
+            exit 1
+          fi
+          if [[ "$DISPATCH_OUTCOME" != success ]]; then
+            echo "::error::The draft build couldn't be started; see the steps above."
+            status error "No preview: the build couldn't start" "$LOG_URL"
+            exit 1
+          fi
+          case "$CONCLUSION" in
+            success)
+              if [[ -n "$DRAFT_URL" ]]; then
+                status success "Preview ready: Details opens the draft" "$DRAFT_URL"
+              else
+                # A draft build from before riptano/datastax-docs-site#376 gives no address.
+                status success "Preview built: Details opens this run's log" "$LOG_URL"
+              fi
+              echo "The draft build succeeded: $RUN_URL"
+              exit 0;;
+            unfinished) status error "Still building after 100 minutes" "$LOG_URL";;
+            cancelled) status error "Cancelled, usually by a newer build of this branch name" "$LOG_URL";;
+            "") status error "The build's result couldn't be read" "$LOG_URL";;
+            *) status failure "Preview build failed: see the comment" "$LOG_URL";;
+          esac
+          echo "::error::The draft build ended with '${CONCLUSION:-no result}'. $RUN_URL"
+          exit 1
